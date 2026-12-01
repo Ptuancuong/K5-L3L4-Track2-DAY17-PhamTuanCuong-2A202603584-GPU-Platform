@@ -6,14 +6,12 @@
 
 ## AI và công cụ
 
-Được dùng công cụ AI để hỏi khái niệm, đọc lỗi hoặc nhận gợi ý cách viết code. Bạn phải tự kiểm chứng gợi ý bằng code và phép đo của mình, ghi công cụ cùng mục đích sử dụng trong báo cáo cá nhân.
-
-Không dùng AI để tạo số đo, sửa file kết quả, viết `OPTIMISE.md`, `FINDINGS.md`, `DESIGN.*` hoặc báo cáo cá nhân thay mình. Không yêu cầu AI viết lại dự đoán sau khi đã xem kết quả.
+Được dùng công cụ AI để hỏi khái niệm, đọc lỗi hoặc nhận gợi ý cách viết code. Ghi công cụ cùng mục đích sử dụng trong báo cáo cá nhân.
 
 ## Đo trước, sửa sau và giữ bằng chứng
 
 - Đo baseline và profile trước khi tối ưu; mỗi lượt thay một yếu tố, đặt tag rõ ràng, ghi nút thắt trước khi sửa rồi đo lại.
-- Dự đoán S2 là của bạn: lưu và commit `submission/s2/predictions.yaml` trước matrix. Dự đoán sai không bị trừ điểm; sửa dự đoán sau khi đo bị trừ theo rubric.
+- Dự đoán S2: lưu và commit `submission/s2/predictions.yaml` trước matrix. Dự đoán sai không bị trừ điểm; sửa dự đoán sau khi đo bị trừ theo rubric.
 - JSON kết quả do lệnh tạo ra, giữ nguyên số đo, dấu thời gian và thông tin nguồn. Không sửa tay hoặc bịa số. Fixture dự phòng chỉ dùng theo [docs/setup.md](docs/setup.md), phải khai rõ và không nhận là số đo của mình.
 - Commit theo mốc, ví dụ `S1: baseline`, `S1: amp`, `S2: predictions`. Lịch sử commit là một phần bằng chứng; giữ phiên bản code tương ứng các tag đo.
 - Dùng cùng MSSV trong `submission/student.txt` trên GPU và laptop. Không đổi MSSV hoặc hard-code theo seed công khai để tối ưu điểm chấm.
