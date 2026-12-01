@@ -1,0 +1,88 @@
+# Section 3 · machine-readable half of my design. The checker recomputes every number here.
+# Why each number is what it is: DESIGN.md. Own measurements: measure_serving.json (tools/measure_serving.py).
+# Units: one REQUEST = one parcel passing a scan tunnel = 4 camera crops (4 images).
+app:
+  name: "LogiX-VN parcel image classifier, 100 sorting hubs"
+  one_line: "Scan tunnels at 100 sorting hubs send 4 camera crops per parcel; a ResNet-18 (the model from S1) returns the parcel class within 200 ms so the conveyor diverter can route it."
+load:
+  peak_rps: 900       # parcels/s nationwide at peak = 3x the 24 h average of 300 parcels/s
+  peak_to_avg: 3
+  slo_p95_ms: 200
+  assumption_why: "Pilot = 1 hub, 2 lines x 1.5 parcels/s = 3 parcels/s. 100x = 100 hubs -> 300 parcels/s on average. Peak 3x: evening inbound wave and 11.11/12.12 sale days. SLO 200 ms: parcel moves at 2 m/s and the diverter sits 1 m after the camera -> 500 ms budget, 200 ms for the model path, the rest for network + PLC."
+tiers:
+  - name: "edge-gateway"
+    kind: "Deployment"
+    bound: "io"
+    load_share: 1.0
+    per_replica_rps: 800        # async gRPC ingest, 1 vCPU; IO-bound like W3 (async 7.5x in S2)
+    target_util: 0.6
+    replicas_peak: 2            # ceil(900 / (800*0.6)) = ceil(1.875) = 2
+    replicas_min: 2
+    latency_s: 0.015
+    in_flight: 13.5             # 900 * 0.015
+    cold_start_s: 5
+    scale_signal: "concurrency"
+    gpu: {type: none, per_replica: 0, sharing: none}
+  - name: "preprocess"
+    kind: "Deployment"
+    bound: "cpu"
+    load_share: 1.0
+    per_replica_rps: 650        # 2 vCPU pod, 2 long-lived processes; JPEG decode 0.177 ms/img measured -> see DESIGN 3
+    target_util: 0.7
+    replicas_peak: 2            # ceil(900 / (650*0.7)) = ceil(1.98) = 2
+    replicas_min: 1
+    latency_s: 0.005
+    in_flight: 4.5              # 900 * 0.005
+    cold_start_s: 8
+    scale_signal: "queue_depth"
+    gpu: {type: none, per_replica: 0, sharing: none}
+  - name: "classifier"
+    kind: "Deployment"          # GPU model server (Triton-style dynamic batching), see manifests/
+    bound: "gpu"
+    load_share: 1.0
+    per_replica_rps: 2400       # 9,600 img/s / 4 img per parcel; 9,600 = ~50 % of S1 X_gpu 19,260 img/s
+    target_util: 0.35           # N+1: if one of 2 replicas dies the other runs at 0.7
+    replicas_peak: 2            # ceil(900 / (2400*0.35)) = ceil(1.07) = 2
+    replicas_min: 1
+    latency_s: 0.03             # <=10 ms batching window + ~12 ms batch 64-256 + queue
+    in_flight: 27               # 900 * 0.03
+    cold_start_s: 30            # image pull (cached) + import torch + CUDA ctx + weights; S1 measured 0.154 s of it
+    scale_signal: "queue_depth"
+    gpu: {type: nvidia-t4, per_replica: 1, sharing: dedicated}
+  - name: "result-writer"
+    kind: "Deployment"
+    bound: "io"
+    load_share: 1.0
+    per_replica_rps: 1500       # batched Kafka produce + DB upsert
+    target_util: 0.6
+    replicas_peak: 1            # ceil(900 / (1500*0.6)) = 1
+    replicas_min: 1
+    latency_s: 0.01
+    in_flight: 9                # 900 * 0.01
+    cold_start_s: 5
+    scale_signal: "queue_depth"
+    gpu: {type: none, per_replica: 0, sharing: none}
+evidence:             # copied from my results files
+  from_s1: {X_gpu_img_s: 19260.363519862443, T_cold_s: 0.1543256000004476}
+  from_s2: {queue_policy_p95_wait_s: 0, cpu_policy_p95_wait_s: 114}
+cost:
+  gpu_hour_usd: 0.35            # T4 on-demand list price (assumption, region dependent), GPU only
+  gpu_hours_per_day_min: 42     # 2 GPUs x 18 h operating + 1 GPU x 6 h night
+  gpu_hours_per_day_peak: 52.5  # sale day: 2 GPUs x 24 h + 3rd GPU pre-warmed 23:30-04:00 (4.5 h)
+  usd_per_1k_requests: 0.00083  # (42 GPU-h x $0.35 + 7 vCPU x 24 h x $0.04) / 25.92 M parcels per day
+failure_modes:
+  - what: "Dirty lens or changed lighting at ONE hub: images still arrive, predictions silently drift"
+    detect: "per-hub mean max-softmax confidence and share of low-confidence (<0.6) parcels vs that hub's 7-day baseline; alert at 3 sigma for 10 min"
+    respond: "flag the hub: its low-confidence parcels go to the manual-sort lane, page hub ops to clean/relight the camera; other hubs unaffected"
+  - what: "11.11 midnight burst: 3x traffic within 5 min, faster than a 30 s GPU cold start"
+    detect: "classifier queue time p95 > 50 ms and gateway in-flight > 2x normal; KEDA queue metric"
+    respond: "cron pre-scale to 3 classifier replicas from 23:30 on sale days; KEDA scales on queue depth; server raises max batch 64 -> 256 (S1: 2.2x img/s for +5-10 ms)"
+  - what: "One GPU node lost (Xid error / node drain / preemption)"
+    detect: "DCGM_FI_DEV_XID_ERRORS > 0, readinessProbe fails, ready replicas < 2"
+    respond: "target_util 0.35 = N+1, the survivor takes the load at ~70 %; PodDisruptionBudget minAvailable 1; replacement Ready in ~30 s"
+  - what: "New model version with a shifted label map or wrong preprocessing goes live"
+    detect: "canary 5 % traffic; agreement with the current model on the same parcels < 98 % (same guard as the S1 bench)"
+    respond: "automatic rollback of the canary; nothing reaches the diverters"
+  - what: "WAN link hub <-> cloud down: the diverter cannot wait"
+    detect: "per-hub request rate drops to 0 / gateway timeouts from one hub"
+    respond: "station falls back to barcode-only routing, buffers images locally, replays them for audit when the link returns"

@@ -1,0 +1,91 @@
+# Tier "classifier": the GPU model server (ResNet-18 from S1, fp16 + channels_last).
+# Sizing in ../design.yaml: per_replica_rps 2400 parcels/s, target_util 0.35 (N+1), replicas 1..2 (3 on sale days).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: parcel-classifier
+  namespace: logix-sorting
+  labels: {app: parcel-classifier, tier: classifier}
+spec:
+  replicas: 2                       # KEDA (classifier-autoscaling.yaml) owns this after creation
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: {maxSurge: 1, maxUnavailable: 0}   # never drop below current capacity during a rollout
+  selector:
+    matchLabels: {app: parcel-classifier}
+  template:
+    metadata:
+      labels: {app: parcel-classifier, tier: classifier}
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8002"
+    spec:
+      priorityClassName: sorting-online       # online sorting outranks nightly retraining on shared GPUs
+      nodeSelector:
+        cloud.google.com/gke-accelerator: nvidia-tesla-t4
+      tolerations:
+        - {key: nvidia.com/gpu, operator: Exists, effect: NoSchedule}
+      topologySpreadConstraints:              # the 2 replicas on different nodes/zones: one node loss = N+1 case
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels: {app: parcel-classifier}
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: server
+          # image built with TORCH_CUDA_ARCH_LIST="7.5;8.6;8.9" (T4, RTX 30xx, L4) - see S1 STACK.md, question 2
+          image: registry.logix.example/parcel-classifier:1.4.0-cu130
+          args: ["--model=/models/resnet18_parcel_fp16.pt", "--max-batch=64", "--batch-window-ms=10",
+                 "--channels-last", "--warmup-batches=3"]
+          ports:
+            - {name: grpc, containerPort: 8001}
+            - {name: metrics, containerPort: 8002}
+            - {name: http, containerPort: 8000}
+          env:
+            - {name: CUDA_MODULE_LOADING, value: LAZY}
+          resources:
+            requests: {cpu: "3", memory: 6Gi, nvidia.com/gpu: 1}
+            limits: {cpu: "4", memory: 8Gi, nvidia.com/gpu: 1}
+          # Process is up long before the model is: ready ONLY after weights are on the GPU and the
+          # warm-up batches ran (the S1 cold-start path), so no request ever pays the cold start.
+          startupProbe:
+            httpGet: {path: /v2/health/live, port: http}
+            periodSeconds: 2
+            failureThreshold: 60             # up to 120 s for image pull + CUDA init on a fresh node
+          readinessProbe:
+            httpGet: {path: /v2/models/resnet18_parcel/ready, port: http}
+            periodSeconds: 5
+            failureThreshold: 2
+          livenessProbe:
+            httpGet: {path: /v2/health/live, port: http}
+            periodSeconds: 10
+            failureThreshold: 3
+          lifecycle:
+            preStop:
+              exec: {command: ["sh", "-c", "sleep 10"]}   # let the Service drop us before in-flight batches end
+          volumeMounts:
+            - {name: models, mountPath: /models, readOnly: true}
+      volumes:
+        - name: models
+          persistentVolumeClaim: {claimName: parcel-models-ro}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: parcel-classifier
+  namespace: logix-sorting
+spec:
+  selector: {app: parcel-classifier}
+  ports:
+    - {name: grpc, port: 8001, targetPort: grpc}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: parcel-classifier
+  namespace: logix-sorting
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels: {app: parcel-classifier}

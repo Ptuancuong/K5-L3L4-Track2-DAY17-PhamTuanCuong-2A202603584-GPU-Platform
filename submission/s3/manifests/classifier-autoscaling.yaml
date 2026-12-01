@@ -1,0 +1,52 @@
+# Scale the GPU tier on WAITING WORK, not CPU (S2: the CPU policy never scaled, p95 wait 114 s;
+# the queue policy kept p95 wait at 0 s). Plus a schedule, because a 3x burst in 5 min is faster
+# than a 30 s GPU cold start: lambda * T_cold = 900 parcels/s * 30 s = 27,000 parcels would pile up.
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: parcel-classifier
+  namespace: logix-sorting
+spec:
+  scaleTargetRef:
+    name: parcel-classifier
+  minReplicaCount: 1            # night (23:00-05:00): 1 GPU; the cron trigger keeps 2 in operating hours
+  maxReplicaCount: 4
+  pollingInterval: 5            # same decision interval as lab/s2/policy.py
+  cooldownPeriod: 300
+  advanced:
+    horizontalPodAutoscalerConfig:
+      behavior:
+        scaleUp:
+          stabilizationWindowSeconds: 0
+          policies: [{type: Pods, value: 2, periodSeconds: 15}]
+        scaleDown:
+          stabilizationWindowSeconds: 300     # >> T_cold: don't drop a GPU we will need again soon
+          policies: [{type: Pods, value: 1, periodSeconds: 120}]
+  triggers:
+    # 1) work waiting: parcels queued in the server per replica. One replica clears 2,400 parcels/s at
+    #    100 %; we run it at 35 %, i.e. ~840/s. Target 30 queued per replica (~35 ms of work).
+    - type: prometheus
+      metadata:
+        serverAddress: http://prometheus.monitoring:9090
+        query: sum(parcel_classifier_queue_depth{namespace="logix-sorting"})
+        threshold: "30"
+    # 2) arrival rate seen at the gateway, so we scale before the queue builds.
+    - type: prometheus
+      metadata:
+        serverAddress: http://prometheus.monitoring:9090
+        query: sum(rate(gateway_parcels_total{namespace="logix-sorting"}[1m]))
+        threshold: "840"
+    # 3) operating hours: at least 2 replicas (N+1) 05:00-23:00
+    - type: cron
+      metadata:
+        timezone: Asia/Ho_Chi_Minh
+        start: 0 5 * * *
+        end: 0 23 * * *
+        desiredReplicas: "2"
+    # 4) sale days (11.11, 12.12): pre-warm 3 replicas from 23:30 the evening before
+    - type: cron
+      metadata:
+        timezone: Asia/Ho_Chi_Minh
+        start: 30 23 10,11 11,12 *
+        end: 0 4 12,13 11,12 *
+        desiredReplicas: "3"

@@ -1,0 +1,53 @@
+# Tier "preprocess": JPEG decode + resize to 32x32 uint8 on CPU (0.177 ms/img/core measured),
+# then forwards uint8 tensors to the classifier (4x fewer bytes than float32, see S1 OPTIMISE #2).
+# Long-lived worker processes: S2 showed spawn costs more than the work itself for short tasks.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: parcel-preprocess
+  namespace: logix-sorting
+  labels: {app: parcel-preprocess, tier: preprocess}
+spec:
+  replicas: 2
+  selector:
+    matchLabels: {app: parcel-preprocess}
+  template:
+    metadata:
+      labels: {app: parcel-preprocess, tier: preprocess}
+    spec:
+      containers:
+        - name: preprocess
+          image: registry.logix.example/parcel-preprocess:1.4.0
+          args: ["--workers=2", "--out=grpc://parcel-classifier:8001"]   # 2 processes: S2 W1 efficiency 93 % at n=2
+          env:
+            - {name: OMP_NUM_THREADS, value: "1"}   # S1 attempt 2a: idle OpenMP threads stole CPU from the hot loop
+          ports:
+            - {name: grpc, containerPort: 9000}
+            - {name: http, containerPort: 9080}
+          resources:
+            requests: {cpu: "2", memory: 1Gi}
+            limits: {cpu: "2", memory: 2Gi}
+          readinessProbe:                       # ready once worker processes are up and the classifier answers
+            httpGet: {path: /ready, port: http}
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: {path: /live, port: http}
+            periodSeconds: 10
+---
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: parcel-preprocess
+  namespace: logix-sorting
+spec:
+  scaleTargetRef:
+    name: parcel-preprocess
+  minReplicaCount: 1
+  maxReplicaCount: 8
+  pollingInterval: 5
+  triggers:
+    - type: prometheus
+      metadata:
+        serverAddress: http://prometheus.monitoring:9090
+        query: sum(parcel_preprocess_queue_depth{namespace="logix-sorting"})
+        threshold: "50"
