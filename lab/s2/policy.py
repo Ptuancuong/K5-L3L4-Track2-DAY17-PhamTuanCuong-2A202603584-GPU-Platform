@@ -57,8 +57,35 @@ def policy_queue(obs: Obs, mem: dict) -> int:
       * workers that are still starting will help soon, but not now
       * a burst that lasts less than one cold start
       * scaling down too eagerly, then paying the cold start again
+
+    Approach:
+      1. Arrival rate  λ ≈ served this second + growth of the queue per second since the last
+         decision. CPU stays ~15 % even when the queue explodes (IO-bound work), so it is not used.
+      2. Steady need   λ / (capacity · ρ) workers, ρ = 0.6 leaves headroom for Poisson noise.
+      3. Backlog need  waiting / (capacity · DECIDE_EVERY): clear today's queue within one
+         decision interval once the new workers are up.
+      4. Starting workers are already part of `ready + starting`, the controller only adds the
+         difference, so they are counted once (not ignored, not double-counted).
+      5. Scale-down only to the highest recommendation of the last 0.5 · cold_s seconds:
+         dropping a worker we may need again soon means paying cold_s worker-seconds again.
     """
-    raise NotImplementedError("TODO: section 2, stage 6")
+    rho = 0.6
+    cap = max(obs.capacity, 1e-9)
+    prev_waiting = mem.get("prev_waiting", obs.waiting)
+    mem["prev_waiting"] = obs.waiting
+    lam = max(0.0, obs.running + (obs.waiting - prev_waiting) / DECIDE_EVERY)
+
+    need = lam / (cap * rho) + obs.waiting / (cap * DECIDE_EVERY)
+    desired = max(MIN_WORKERS, math.ceil(need))
+
+    hold_s = 0.5 * obs.cold_s
+    hist = mem.setdefault("recs", [])
+    hist.append((obs.t, desired))
+    mem["recs"] = hist = [(t, d) for t, d in hist if obs.t - t <= hold_s]
+    current = obs.ready + obs.starting
+    if desired < current:
+        desired = min(current, max(d for _, d in hist))
+    return desired
 
 
 POLICIES = {"cpu": policy_cpu, "queue": policy_queue}
